@@ -1,10 +1,14 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import tempfile
+import shutil
+
 from pathlib import Path
 from urllib.parse import urlparse
+from contextlib import suppress
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -23,25 +27,44 @@ from aiogram.enums import ParseMode
 import yt_dlp
 
 
-# ==========================================
-#       MRNOBODY INSTAGRAM DOWNLOADER
-#                VERSION 1.2
-#       Built by Reza Yousefi (MrNobody)
-# ==========================================
+# =====================================================
+# CONFIG
+# =====================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+INSTAGRAM_COOKIES = os.getenv("INSTAGRAM_COOKIES", "")
 
 MAX_FILE_SIZE = 48 * 1024 * 1024
 MAX_MEDIA = 10
 
 DOWNLOAD_LIMIT = asyncio.Semaphore(3)
 
+BASE_DIR = Path(__file__).parent
+DOWNLOAD_DIR = BASE_DIR / "downloads"
+
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+CHANNEL_USERNAME = "MrNobody_ir"
+SUPPORT_USERNAME = "Sup_Nobody"
+
+BOT_VERSION = "2.0.0"
+
+
+# =====================================================
+# LOGGING
+# =====================================================
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
 logger = logging.getLogger("MrNobody")
+
+
+# =====================================================
+# BOT
+# =====================================================
 
 bot = Bot(
     token=BOT_TOKEN,
@@ -52,13 +75,17 @@ bot = Bot(
 
 dp = Dispatcher()
 
-user_stats = {}
 user_locks = {}
 
+stats = {
+    "downloads": 0,
+    "users": set()
+}
 
-# ==========================================
-#                  KEYBOARDS
-# ==========================================
+
+# =====================================================
+# KEYBOARDS
+# =====================================================
 
 def main_keyboard():
 
@@ -67,34 +94,32 @@ def main_keyboard():
 
             [
                 InlineKeyboardButton(
-                    text="📥 دانلود محتوا",
+                    text="📥 دانلود از اینستاگرام",
                     callback_data="download"
                 )
             ],
 
             [
                 InlineKeyboardButton(
-                    text="📊 آمار من",
+                    text="📊 آمار ربات",
                     callback_data="stats"
                 ),
 
                 InlineKeyboardButton(
-                    text="ℹ️ راهنما",
+                    text="📚 راهنما",
                     callback_data="help"
                 )
             ],
 
             [
                 InlineKeyboardButton(
-                    text="📢 کانال ما",
-                    url="https://t.me/Mrnobody_ir"
-                )
-            ],
+                    text="📢 کانال",
+                    url=f"https://t.me/{CHANNEL_USERNAME}"
+                ),
 
-            [
                 InlineKeyboardButton(
-                    text="👨‍💻 پشتیبانی",
-                    url="https://t.me/Sup_Nobody"
+                    text="💬 پشتیبانی",
+                    url=f"https://t.me/{SUPPORT_USERNAME}"
                 )
             ]
 
@@ -108,7 +133,7 @@ def back_keyboard():
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🏠 منوی اصلی",
+                    text="🔙 بازگشت",
                     callback_data="home"
                 )
             ]
@@ -116,75 +141,147 @@ def back_keyboard():
     )
 
 
-# ==========================================
-#                    TEXTS
-# ==========================================
+# =====================================================
+# COOKIE NORMALIZER
+# =====================================================
 
-WELCOME = """
-<b>🫥 MRNOBODY DOWNLOADER</b>
+def normalize_netscape_cookies(cookie_data: str) -> str:
 
-━━━━━━━━━━━━━━━━━━━━
+    if not cookie_data:
+        raise ValueError("Instagram cookies are not configured.")
 
-سلام {name} عزیز! 👋
+    cookie_data = cookie_data.strip()
 
-به ربات دانلودر اینستاگرام خوش اومدی.
+    # Cookie-Editor JSON support
+    if cookie_data.startswith("["):
 
-با این ربات می‌تونی محتوای مجاز
-اینستاگرام رو با چند کلیک دانلود کنی.
+        try:
+            cookies = json.loads(cookie_data)
 
-<b>✨ امکانات ربات:</b>
+        except json.JSONDecodeError:
+            raise ValueError("Invalid cookie JSON.")
 
-📸 دانلود پست‌ها
-🎬 دانلود Reels
-🖼 دانلود تصاویر
-🎞 دانلود ویدئو
-📚 دانلود پست‌های چنداسلایدی
-⚡ پردازش همزمان درخواست‌ها
+        lines = [
+            "# Netscape HTTP Cookie File"
+        ]
 
-━━━━━━━━━━━━━━━━━━━━
+        for cookie in cookies:
 
-<b>🚀 سریع، ساده و کاربردی</b>
+            domain = cookie.get("domain", "")
+            path = cookie.get("path", "/")
 
-<i>Powered by MrNobody</i>
-"""
+            secure = (
+                "TRUE"
+                if cookie.get("secure", False)
+                else "FALSE"
+            )
+
+            expiration = cookie.get(
+                "expirationDate",
+                cookie.get("expires", 0)
+            )
+
+            if expiration is None or expiration < 0:
+                expiration = 0
+
+            name = cookie.get("name", "")
+            value = cookie.get("value", "")
+
+            if not domain or not name:
+                continue
+
+            include_subdomains = (
+                "TRUE"
+                if domain.startswith(".")
+                else "FALSE"
+            )
+
+            if cookie.get("httpOnly", False):
+                domain = "#HttpOnly_" + domain
+
+            line = "\t".join([
+                domain,
+                include_subdomains,
+                path,
+                secure,
+                str(int(expiration)),
+                name,
+                value
+            ])
+
+            lines.append(line)
+
+        return "\n".join(lines) + "\n"
+
+    # Netscape format support
+    lines = [
+        "# Netscape HTTP Cookie File"
+    ]
+
+    for line_number, raw_line in enumerate(
+        cookie_data.splitlines(),
+        1
+    ):
+
+        line = raw_line.strip()
+
+        if not line:
+            continue
+
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+
+        # First try tab-separated format
+        parts = line.split("\t")
+
+        # Handle space-separated exports
+        if len(parts) != 7:
+            parts = re.split(r"\s+", line, maxsplit=6)
+
+        if len(parts) != 7:
+
+            raise ValueError(
+                f"Invalid Netscape cookie entry at line {line_number}"
+            )
+
+        domain, include_subdomains, path, secure, expiration, name, value = parts
+
+        if not domain or not name:
+            continue
+
+        if include_subdomains.upper() not in ("TRUE", "FALSE"):
+            raise ValueError(
+                f"Invalid cookie domain flag at line {line_number}"
+            )
+
+        if secure.upper() not in ("TRUE", "FALSE"):
+            raise ValueError(
+                f"Invalid cookie secure flag at line {line_number}"
+            )
+
+        lines.append(
+            "\t".join([
+                domain,
+                include_subdomains.upper(),
+                path,
+                secure.upper(),
+                expiration,
+                name,
+                value
+            ])
+        )
+
+    if len(lines) < 2:
+        raise ValueError("No valid Instagram cookies found.")
+
+    return "\n".join(lines) + "\n"
 
 
-HELP_TEXT = """
-<b>📚 راهنمای استفاده</b>
+# =====================================================
+# URL VALIDATION
+# =====================================================
 
-━━━━━━━━━━━━━━━━━━━━
-
-<b>روش دانلود:</b>
-
-1️⃣ لینک پست یا Reel را کپی کن.
-2️⃣ لینک را برای ربات بفرست.
-3️⃣ منتظر پردازش بمان.
-4️⃣ محتوای دانلودشده را دریافت کن.
-
-━━━━━━━━━━━━━━━━━━━━
-
-<b>فرمت‌های پشتیبانی‌شده:</b>
-
-• Instagram Posts
-• Instagram Reels
-• Instagram Videos
-• Instagram Photos
-• Carousel
-
-⚠️ فقط محتوایی که مجاز به دسترسی
-به آن هستی قابل دانلود است.
-
-━━━━━━━━━━━━━━━━━━━━
-
-👨‍💻 Support: @Sup_Nobody
-"""
-
-
-# ==========================================
-#                URL VALIDATION
-# ==========================================
-
-def validate_instagram_url(url):
+def validate_instagram_url(url: str):
 
     try:
 
@@ -193,124 +290,61 @@ def validate_instagram_url(url):
         if parsed.scheme not in ("http", "https"):
             return False
 
-        hostname = (parsed.hostname or "").lower()
-
-        if hostname not in (
+        if parsed.hostname not in (
             "instagram.com",
             "www.instagram.com"
         ):
             return False
 
-        path = parsed.path.strip("/")
-
-        if not path:
-            return False
-
-        return bool(
-            re.match(
-                r"^(p|reel|tv)/[A-Za-z0-9_-]+$",
-                path
-            )
+        valid_paths = (
+            "/p/",
+            "/reel/",
+            "/tv/"
         )
 
-    except Exception:
+        return parsed.path.startswith(valid_paths)
 
+    except Exception:
         return False
 
 
-# ==========================================
-#          COOKIE FORMAT NORMALIZER
-# ==========================================
+# =====================================================
+# DOWNLOAD ENGINE
+# =====================================================
 
-def normalize_netscape_cookies(cookie_data):
+def download_instagram(url: str, folder: str):
 
-    normalized = []
-
-    for line in cookie_data.splitlines():
-
-        line = line.strip()
-
-        if not line:
-            continue
-
-        # Preserve HttpOnly cookie entries
-        if line.startswith("#") and not line.startswith("#HttpOnly_"):
-            continue
-
-        parts = re.split(
-            r"\s+",
-            line,
-            maxsplit=6
-        )
-
-        if len(parts) != 7:
-
-            raise ValueError(
-                "Invalid Netscape cookie entry. "
-                "Check the cookie export format."
-            )
-
-        normalized.append(
-            "\t".join(parts)
-        )
-
-    if not normalized:
-
-        raise ValueError(
-            "Instagram cookies are empty."
-        )
-
-    return (
-        "# Netscape HTTP Cookie File\n"
-        + "\n".join(normalized)
-        + "\n"
-    )
-
-
-# ==========================================
-#            DOWNLOAD ENGINE
-# ==========================================
-
-def download_instagram(url, folder):
-
-    output_template = str(
-        Path(folder) / "%(id)s.%(ext)s"
-    )
-
-    cookie_data = os.getenv(
-        "INSTAGRAM_COOKIES",
-        ""
-    ).strip()
-
-    cookie_path = None
+    cookie_file = None
 
     try:
 
-        # Prepare cookies
-
-        if cookie_data:
-
-            normalized_cookies = normalize_netscape_cookies(
-                cookie_data
+        if not INSTAGRAM_COOKIES:
+            raise ValueError(
+                "Instagram cookies are not configured."
             )
 
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                suffix=".txt",
-                prefix="mrnobody_",
-                delete=False
-            ) as cookie_file:
+        normalized = normalize_netscape_cookies(
+            INSTAGRAM_COOKIES
+        )
 
-                cookie_file.write(
-                    normalized_cookies
-                )
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".txt",
+            encoding="utf-8",
+            delete=False
+        ) as file:
 
-                cookie_path = cookie_file.name
+            file.write(normalized)
+            cookie_file = file.name
 
-        # yt-dlp configuration
+        output_template = os.path.join(
+            folder,
+            "%(title).80s_%(id)s.%(ext)s"
+        )
 
         options = {
+
+            "cookiefile": cookie_file,
 
             "outtmpl": output_template,
 
@@ -320,7 +354,7 @@ def download_instagram(url, folder):
 
             "noplaylist": False,
 
-            "ignoreerrors": True,
+            "ignoreerrors": False,
 
             "quiet": True,
 
@@ -328,27 +362,17 @@ def download_instagram(url, folder):
 
             "max_filesize": MAX_FILE_SIZE,
 
-            "max_downloads": MAX_MEDIA,
-
             "socket_timeout": 30,
 
             "retries": 3,
 
             "fragment_retries": 3,
 
-            "writethumbnail": False,
-
-            "windowsfilenames": True,
-
             "noprogress": True,
 
+            "restrictfilenames": True,
+
         }
-
-        if cookie_path:
-
-            options["cookiefile"] = cookie_path
-
-        # Download
 
         with yt_dlp.YoutubeDL(options) as ydl:
 
@@ -357,109 +381,197 @@ def download_instagram(url, folder):
                 download=True
             )
 
-        # Collect files
+        if not info:
+            raise ValueError("No media information returned.")
 
         files = []
 
-        allowed_extensions = {
+        for path in Path(folder).iterdir():
 
-            ".mp4",
-            ".mkv",
-            ".webm",
+            if not path.is_file():
+                continue
+
+            if path.suffix.lower() not in (
+                ".mp4",
+                ".mkv",
+                ".webm",
+                ".jpg",
+                ".jpeg",
+                ".png",
+                ".webp"
+            ):
+                continue
+
+            if path.stat().st_size > MAX_FILE_SIZE:
+                continue
+
+            files.append(str(path))
+
+        if not files:
+            raise ValueError(
+                "No downloadable media found."
+            )
+
+        return info, files[:MAX_MEDIA]
+
+    finally:
+
+        if cookie_file:
+
+            with suppress(Exception):
+                os.remove(cookie_file)
+
+
+# =====================================================
+# SEND MEDIA
+# =====================================================
+
+async def send_media(message: Message, files):
+
+    if len(files) == 1:
+
+        path = files[0]
+
+        extension = Path(path).suffix.lower()
+
+        file = FSInputFile(path)
+
+        if extension in (
             ".jpg",
             ".jpeg",
             ".png",
             ".webp"
+        ):
 
-        }
+            await message.answer_photo(
+                photo=file,
+                caption="✅ دانلود با موفقیت انجام شد."
+            )
 
-        for file in Path(folder).iterdir():
+        else:
 
-            if not file.is_file():
-                continue
+            await message.answer_video(
+                video=file,
+                caption="✅ دانلود با موفقیت انجام شد.",
+                supports_streaming=True
+            )
 
-            if file.stat().st_size == 0:
-                continue
+        return
 
-            if file.stat().st_size > MAX_FILE_SIZE:
-                continue
+    media = []
 
-            if file.suffix.lower() in allowed_extensions:
+    for path in files[:10]:
 
-                files.append(file)
+        extension = Path(path).suffix.lower()
 
-        files.sort()
+        file = FSInputFile(path)
 
-        return info, files
+        if extension in (
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp"
+        ):
 
-    finally:
+            media.append(
+                InputMediaPhoto(media=file)
+            )
 
-        # Remove temporary cookies
+        else:
 
-        if cookie_path:
-
-            try:
-
-                os.remove(cookie_path)
-
-            except OSError:
-
-                logger.warning(
-                    "Temporary cookie cleanup failed."
+            media.append(
+                InputMediaVideo(
+                    media=file,
+                    supports_streaming=True
                 )
+            )
+
+    if media:
+
+        await message.answer_media_group(
+            media=media
+        )
 
 
-# ==========================================
-#                    START
-# ==========================================
+# =====================================================
+# START
+# =====================================================
 
 @dp.message(CommandStart())
 async def start_handler(message: Message):
 
+    stats["users"].add(message.from_user.id)
+
+    text = """
+<b>🫥 MRNOBODY INSTAGRAM DOWNLOADER</b>
+
+━━━━━━━━━━━━━━━━━━
+
+سلام! خوش اومدی 👋
+
+با این ربات می‌تونی محتوای عمومی و محتوایی که مجاز به دسترسی و دانلودش هستی از اینستاگرام دریافت کنی.
+
+<b>امکانات:</b>
+
+📥 دانلود ویدیو
+🎬 دانلود ریلز
+🖼 دریافت تصاویر
+⚡ پردازش سریع
+🔒 رابط کاربری ساده
+
+━━━━━━━━━━━━━━━━━━
+
+<i>Built by Reza Yousefi (MrNobody)</i>
+"""
+
     await message.answer(
-        WELCOME.format(
-            name=message.from_user.first_name
-        ),
+        text,
         reply_markup=main_keyboard()
     )
 
 
-# ==========================================
-#                    HELP
-# ==========================================
+# =====================================================
+# HELP
+# =====================================================
 
 @dp.message(Command("help"))
 async def help_handler(message: Message):
 
     await message.answer(
-        HELP_TEXT,
+        """
+<b>📚 راهنمای استفاده</b>
+
+1️⃣ لینک پست یا ریلز اینستاگرام را کپی کن.
+
+2️⃣ لینک را برای ربات بفرست.
+
+3️⃣ منتظر بمان تا پردازش انجام شود.
+
+4️⃣ فایل دانلودشده را دریافت کن.
+
+━━━━━━━━━━━━━━━━━━
+
+<b>فرمت‌های پشتیبانی‌شده:</b>
+
+• پست
+• ریلز
+• تصاویر
+• ویدیو
+""",
         reply_markup=back_keyboard()
     )
 
 
-# ==========================================
-#                    HOME
-# ==========================================
+# =====================================================
+# CALLBACKS
+# =====================================================
 
 @dp.callback_query(F.data == "home")
-async def home_handler(callback: CallbackQuery):
+async def home_callback(callback: CallbackQuery):
 
     await callback.message.edit_text(
-        WELCOME.format(
-            name=callback.from_user.first_name
-        ),
+        "🫥 <b>MRNOBODY DOWNLOADER</b>\n\nبه منوی اصلی خوش برگشتی.",
         reply_markup=main_keyboard()
-    )
-
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "help")
-async def help_callback(callback: CallbackQuery):
-
-    await callback.message.edit_text(
-        HELP_TEXT,
-        reply_markup=back_keyboard()
     )
 
     await callback.answer()
@@ -468,136 +580,52 @@ async def help_callback(callback: CallbackQuery):
 @dp.callback_query(F.data == "download")
 async def download_callback(callback: CallbackQuery):
 
-    await callback.message.edit_text(
+    await callback.message.answer(
+        "📥 لینک اینستاگرام رو ارسال کن."
+    )
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "help")
+async def help_callback(callback: CallbackQuery):
+
+    await callback.message.answer(
         """
-<b>📥 بخش دانلود</b>
+<b>📚 راهنما</b>
 
-━━━━━━━━━━━━━━━━━━━━
-
-لینک پست یا Reel اینستاگرام
-رو همینجا برام ارسال کن.
-
-⚡ بعد از دریافت لینک، دانلود شروع می‌شه.
-
-━━━━━━━━━━━━━━━━━━━━
-
-<i>MrNobody Downloader</i>
+لینک پست یا ریلز اینستاگرام را ارسال کن تا پردازش شود.
 """,
         reply_markup=back_keyboard()
     )
 
     await callback.answer()
 
-
-# ==========================================
-#                    STATS
-# ==========================================
 
 @dp.callback_query(F.data == "stats")
 async def stats_callback(callback: CallbackQuery):
 
-    uid = callback.from_user.id
+    text = f"""
+<b>📊 آمار ربات</b>
 
-    count = user_stats.get(uid, 0)
+👥 کاربران: {len(stats["users"])}
 
-    await callback.message.edit_text(
-        f"""
-<b>📊 آمار حساب شما</b>
+📥 دانلودهای موفق: {stats["downloads"]}
 
-━━━━━━━━━━━━━━━━━━━━
+⚙️ نسخه: {BOT_VERSION}
+"""
 
-👤 نام: {callback.from_user.first_name}
-
-🆔 شناسه: <code>{uid}</code>
-
-📥 دانلودهای موفق: <b>{count}</b>
-
-━━━━━━━━━━━━━━━━━━━━
-
-<i>Powered by MrNobody</i>
-""",
+    await callback.message.answer(
+        text,
         reply_markup=back_keyboard()
     )
 
     await callback.answer()
 
 
-# ==========================================
-#                 SEND MEDIA
-# ==========================================
-
-async def send_downloaded_media(message, files):
-
-    for start in range(0, len(files), MAX_MEDIA):
-
-        batch = files[start:start + MAX_MEDIA]
-
-        media = []
-
-        for file in batch:
-
-            uploaded_file = FSInputFile(file)
-
-            ext = file.suffix.lower()
-
-            if ext in (
-                ".jpg",
-                ".jpeg",
-                ".png",
-                ".webp"
-            ):
-
-                media.append(
-                    InputMediaPhoto(
-                        media=uploaded_file
-                    )
-                )
-
-            elif ext in (
-                ".mp4",
-                ".mkv",
-                ".webm"
-            ):
-
-                media.append(
-                    InputMediaVideo(
-                        media=uploaded_file
-                    )
-                )
-
-        if not media:
-            continue
-
-        if len(media) == 1:
-
-            item = media[0]
-
-            if isinstance(item, InputMediaPhoto):
-
-                await message.answer_photo(
-                    photo=item.media,
-                    caption="🫥 <b>Downloaded by MrNobody</b>"
-                )
-
-            else:
-
-                await message.answer_video(
-                    video=item.media,
-                    caption="🫥 <b>Downloaded by MrNobody</b>"
-                )
-
-        else:
-
-            await message.answer_media_group(
-                media=media
-            )
-
-        await asyncio.sleep(0.5)
-
-
-# ==========================================
-#               DOWNLOAD HANDLER
-# ==========================================
+# =====================================================
+# DOWNLOAD HANDLER
+# =====================================================
 
 @dp.message(F.text)
 async def download_handler(message: Message):
@@ -607,35 +635,30 @@ async def download_handler(message: Message):
     if not validate_instagram_url(url):
 
         await message.answer(
-            """
-❌ <b>لینک نامعتبر است!</b>
-
-لطفاً یک لینک معتبر از پست یا Reel
-اینستاگرام ارسال کن.
-""",
-            reply_markup=main_keyboard()
+            "❌ لینک معتبر اینستاگرام ارسال کن."
         )
 
         return
 
-    uid = message.from_user.id
+    user_id = message.from_user.id
 
-    if uid not in user_locks:
+    if user_id not in user_locks:
+        user_locks[user_id] = asyncio.Lock()
 
-        user_locks[uid] = asyncio.Lock()
+    lock = user_locks[user_id]
 
-    if user_locks[uid].locked():
+    if lock.locked():
 
         await message.answer(
-            "⏳ درخواست قبلی شما هنوز در حال پردازش است."
+            "⏳ یک دانلود در حال انجام داری. لطفاً صبر کن."
         )
 
         return
 
-    async with user_locks[uid]:
+    async with lock:
 
         status = await message.answer(
-            "⚡ <b>درخواست دریافت شد!</b>\n\n🔍 در حال بررسی لینک..."
+            "⏳ در حال بررسی لینک..."
         )
 
         try:
@@ -643,109 +666,66 @@ async def download_handler(message: Message):
             async with DOWNLOAD_LIMIT:
 
                 await status.edit_text(
-                    "📥 <b>در حال دانلود محتوا...</b>\n\n⚡ موتور دانلود فعال شد."
+                    "📥 در حال دانلود محتوا...\n\nلطفاً صبر کن."
                 )
 
-                with tempfile.TemporaryDirectory(
-                    prefix="mrnobody_"
-                ) as folder:
+                with tempfile.TemporaryDirectory() as temp_dir:
 
                     info, files = await asyncio.to_thread(
                         download_instagram,
                         url,
-                        folder
+                        temp_dir
                     )
-
-                    if not files:
-
-                        await status.edit_text(
-                            """
-❌ <b>دانلود ناموفق بود!</b>
-
-دلایل احتمالی:
-
-• محتوا خصوصی یا حذف شده است.
-• کوکی نامعتبر یا منقضی شده است.
-• اینستاگرام دسترسی را محدود کرده است.
-• حجم محتوا بیشتر از حد مجاز است.
-
-لطفاً بعداً دوباره تلاش کن.
-""",
-                            reply_markup=main_keyboard()
-                        )
-
-                        return
 
                     await status.edit_text(
-                        f"""
-✅ <b>دانلود انجام شد!</b>
-
-━━━━━━━━━━━━━━━━━━━━
-
-📦 تعداد فایل‌ها: {len(files)}
-
-📤 در حال ارسال به تلگرام...
-"""
+                        "📤 دانلود انجام شد؛ در حال ارسال فایل..."
                     )
 
-                    await send_downloaded_media(
+                    await send_media(
                         message,
                         files
                     )
 
-                    user_stats[uid] = (
-                        user_stats.get(uid, 0) + 1
-                    )
+                    stats["downloads"] += 1
 
-                    await status.edit_text(
-                        """
-🎉 <b>عملیات با موفقیت انجام شد!</b>
+                    stats["users"].add(user_id)
 
-━━━━━━━━━━━━━━━━━━━━
+                    await status.delete()
 
-تمام فایل‌های قابل ارسال
-برای شما ارسال شدند.
+        except Exception as error:
 
-🫥 Powered by <b>MrNobody</b>
-""",
-                        reply_markup=main_keyboard()
-                    )
-
-                    logger.info(
-                        "Successful download | User: %s | Files: %s",
-                        uid,
-                        len(files)
-                    )
-
-        except Exception:
-
-            logger.exception(
-                "Download error | User: %s",
-                uid
+            logger.error(
+                "Download failed | User: %s | Error type: %s",
+                user_id,
+                type(error).__name__
             )
 
             await status.edit_text(
                 """
-⚠️ <b>خطایی هنگام دانلود رخ داد.</b>
+❌ <b>دانلود انجام نشد.</b>
 
-لطفاً کمی بعد دوباره تلاش کن.
+ممکن است:
 
-👨‍💻 @Sup_Nobody
-""",
-                reply_markup=main_keyboard()
+• لینک معتبر نباشد.
+• محتوای موردنظر در دسترس نباشد.
+• اینستاگرام درخواست را محدود کرده باشد.
+• تنظیمات کوکی مشکل داشته باشد.
+
+لطفاً بعداً دوباره امتحان کن.
+"""
             )
 
 
-# ==========================================
-#                     MAIN
-# ==========================================
+# =====================================================
+# MAIN
+# =====================================================
 
 async def main():
 
     if not BOT_TOKEN:
 
-        raise ValueError(
-            "BOT_TOKEN environment variable is missing!"
+        raise RuntimeError(
+            "BOT_TOKEN is missing."
         )
 
     logger.info(
@@ -757,8 +737,7 @@ async def main():
     )
 
     await dp.start_polling(
-        bot,
-        allowed_updates=dp.resolve_used_update_types()
+        bot
     )
 
 
@@ -770,6 +749,4 @@ if __name__ == "__main__":
 
     except KeyboardInterrupt:
 
-        logger.info(
-            "MrNobody Downloader stopped."
-        )
+        logger.info("Bot stopped.")
