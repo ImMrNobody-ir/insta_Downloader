@@ -25,7 +25,7 @@ import yt_dlp
 
 # ==========================================
 #       MRNOBODY INSTAGRAM DOWNLOADER
-#              VERSION 1.1.0
+#                VERSION 1.2
 #       Built by Reza Yousefi (MrNobody)
 # ==========================================
 
@@ -33,6 +33,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 MAX_FILE_SIZE = 48 * 1024 * 1024
 MAX_MEDIA = 10
+
 DOWNLOAD_LIMIT = asyncio.Semaphore(3)
 
 logging.basicConfig(
@@ -128,7 +129,7 @@ WELCOME = """
 
 به ربات دانلودر اینستاگرام خوش اومدی.
 
-با این ربات می‌تونی محتوای عمومی
+با این ربات می‌تونی محتوای مجاز
 اینستاگرام رو با چند کلیک دانلود کنی.
 
 <b>✨ امکانات ربات:</b>
@@ -168,7 +169,7 @@ HELP_TEXT = """
 • Instagram Reels
 • Instagram Videos
 • Instagram Photos
-• Carousel (در صورت پشتیبانی)
+• Carousel
 
 ⚠️ فقط محتوایی که مجاز به دسترسی
 به آن هستی قابل دانلود است.
@@ -180,7 +181,7 @@ HELP_TEXT = """
 
 
 # ==========================================
-#               URL VALIDATION
+#                URL VALIDATION
 # ==========================================
 
 def validate_instagram_url(url):
@@ -205,12 +206,9 @@ def validate_instagram_url(url):
         if not path:
             return False
 
-        if path.startswith("stories/"):
-            return False
-
         return bool(
             re.match(
-                r"^(p|reel|tv)/[A-Za-z0-9_-]+/?$",
+                r"^(p|reel|tv)/[A-Za-z0-9_-]+$",
                 path
             )
         )
@@ -221,7 +219,56 @@ def validate_instagram_url(url):
 
 
 # ==========================================
-#           INSTAGRAM DOWNLOAD ENGINE
+#          COOKIE FORMAT NORMALIZER
+# ==========================================
+
+def normalize_netscape_cookies(cookie_data):
+
+    normalized = []
+
+    for line in cookie_data.splitlines():
+
+        line = line.strip()
+
+        if not line:
+            continue
+
+        # Preserve HttpOnly cookie entries
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+
+        parts = re.split(
+            r"\s+",
+            line,
+            maxsplit=6
+        )
+
+        if len(parts) != 7:
+
+            raise ValueError(
+                "Invalid Netscape cookie entry. "
+                "Check the cookie export format."
+            )
+
+        normalized.append(
+            "\t".join(parts)
+        )
+
+    if not normalized:
+
+        raise ValueError(
+            "Instagram cookies are empty."
+        )
+
+    return (
+        "# Netscape HTTP Cookie File\n"
+        + "\n".join(normalized)
+        + "\n"
+    )
+
+
+# ==========================================
+#            DOWNLOAD ENGINE
 # ==========================================
 
 def download_instagram(url, folder):
@@ -239,23 +286,29 @@ def download_instagram(url, folder):
 
     try:
 
-        # Create temporary cookie file
+        # Prepare cookies
 
         if cookie_data:
+
+            normalized_cookies = normalize_netscape_cookies(
+                cookie_data
+            )
 
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 suffix=".txt",
-                prefix="mrnobody_cookies_",
+                prefix="mrnobody_",
                 delete=False
             ) as cookie_file:
 
-                cookie_file.write(cookie_data)
+                cookie_file.write(
+                    normalized_cookies
+                )
 
                 cookie_path = cookie_file.name
 
-        # Download configuration
+        # yt-dlp configuration
 
         options = {
 
@@ -287,15 +340,15 @@ def download_instagram(url, folder):
 
             "windowsfilenames": True,
 
-        }
+            "noprogress": True,
 
-        # Enable cookie authentication
+        }
 
         if cookie_path:
 
             options["cookiefile"] = cookie_path
 
-        # Execute download
+        # Download
 
         with yt_dlp.YoutubeDL(options) as ydl:
 
@@ -304,7 +357,7 @@ def download_instagram(url, folder):
                 download=True
             )
 
-        # Collect downloaded files
+        # Collect files
 
         files = []
 
@@ -341,7 +394,7 @@ def download_instagram(url, folder):
 
     finally:
 
-        # Remove temporary cookie file
+        # Remove temporary cookies
 
         if cookie_path:
 
@@ -352,12 +405,12 @@ def download_instagram(url, folder):
             except OSError:
 
                 logger.warning(
-                    "Could not remove temporary cookie file."
+                    "Temporary cookie cleanup failed."
                 )
 
 
 # ==========================================
-#                  START
+#                    START
 # ==========================================
 
 @dp.message(CommandStart())
@@ -372,7 +425,7 @@ async def start_handler(message: Message):
 
 
 # ==========================================
-#                  HELP
+#                    HELP
 # ==========================================
 
 @dp.message(Command("help"))
@@ -385,7 +438,7 @@ async def help_handler(message: Message):
 
 
 # ==========================================
-#                HOME MENU
+#                    HOME
 # ==========================================
 
 @dp.callback_query(F.data == "home")
@@ -437,7 +490,7 @@ async def download_callback(callback: CallbackQuery):
 
 
 # ==========================================
-#                   STATS
+#                    STATS
 # ==========================================
 
 @dp.callback_query(F.data == "stats")
@@ -470,7 +523,7 @@ async def stats_callback(callback: CallbackQuery):
 
 
 # ==========================================
-#                SEND MEDIA
+#                 SEND MEDIA
 # ==========================================
 
 async def send_downloaded_media(message, files):
@@ -515,8 +568,6 @@ async def send_downloaded_media(message, files):
         if not media:
             continue
 
-        # Single file
-
         if len(media) == 1:
 
             item = media[0]
@@ -534,8 +585,6 @@ async def send_downloaded_media(message, files):
                     video=item.media,
                     caption="🫥 <b>Downloaded by MrNobody</b>"
                 )
-
-        # Multiple files
 
         else:
 
@@ -563,10 +612,6 @@ async def download_handler(message: Message):
 
 لطفاً یک لینک معتبر از پست یا Reel
 اینستاگرام ارسال کن.
-
-مثال:
-
-<code>https://www.instagram.com/reel/...</code>
 """,
             reply_markup=main_keyboard()
         )
@@ -590,15 +635,7 @@ async def download_handler(message: Message):
     async with user_locks[uid]:
 
         status = await message.answer(
-            """
-⚡ <b>درخواست دریافت شد!</b>
-
-━━━━━━━━━━━━━━━━━━━━
-
-🔍 در حال بررسی لینک...
-
-<i>Please wait...</i>
-"""
+            "⚡ <b>درخواست دریافت شد!</b>\n\n🔍 در حال بررسی لینک..."
         )
 
         try:
@@ -606,15 +643,7 @@ async def download_handler(message: Message):
             async with DOWNLOAD_LIMIT:
 
                 await status.edit_text(
-                    """
-📥 <b>در حال دانلود محتوا...</b>
-
-━━━━━━━━━━━━━━━━━━━━
-
-⚡ موتور دانلود فعال شد.
-
-🔄 لطفاً صبر کن...
-"""
+                    "📥 <b>در حال دانلود محتوا...</b>\n\n⚡ موتور دانلود فعال شد."
                 )
 
                 with tempfile.TemporaryDirectory(
@@ -636,10 +665,9 @@ async def download_handler(message: Message):
 دلایل احتمالی:
 
 • محتوا خصوصی یا حذف شده است.
-• دسترسی اینستاگرام محدود شده است.
 • کوکی نامعتبر یا منقضی شده است.
-• نسخه yt-dlp نیاز به به‌روزرسانی دارد.
-• حجم فایل از محدودیت مجاز بیشتر است.
+• اینستاگرام دسترسی را محدود کرده است.
+• حجم محتوا بیشتر از حد مجاز است.
 
 لطفاً بعداً دوباره تلاش کن.
 """,
@@ -657,8 +685,6 @@ async def download_handler(message: Message):
 📦 تعداد فایل‌ها: {len(files)}
 
 📤 در حال ارسال به تلگرام...
-
-<i>MrNobody Downloader</i>
 """
                     )
 
@@ -704,8 +730,6 @@ async def download_handler(message: Message):
 
 لطفاً کمی بعد دوباره تلاش کن.
 
-در صورت تکرار مشکل با پشتیبانی تماس بگیر.
-
 👨‍💻 @Sup_Nobody
 """,
                 reply_markup=main_keyboard()
@@ -713,7 +737,7 @@ async def download_handler(message: Message):
 
 
 # ==========================================
-#                    MAIN
+#                     MAIN
 # ==========================================
 
 async def main():
